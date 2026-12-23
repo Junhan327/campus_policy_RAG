@@ -4,15 +4,24 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
+# 操作系统文件
+.DS_Store
+Thumbs.db
+
 # uv 虚拟环境
 .venv/
 
 # 运行时数据（文档与向量库）
 data/*
 !data/.gitkeep
+!data/docs/
+!data/docs/.gitkeep
 
 # 环境变量与密钥
 .env
+
+# 教学/说明文档（项目关键文件说明 PDF 等，不纳入版本管理）
+/docs/
 
 # 未来前端
 frontend/node_modules/
