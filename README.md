@@ -6,8 +6,18 @@
 
 - Python 3.12（由 uv 管理，见 `.python-version`）
 - 依赖与虚拟环境：uv
+- Node.js 18+（前端）
 
-## 快速开始
+## 一键启动前后端
+
+```bash
+./dev.sh
+```
+
+同时启动后端（<http://127.0.0.1:8000>）和前端（<http://localhost:5173>），按 `Ctrl+C` 一起停止。
+首次运行会自动安装前端依赖；缺少 `.env` 时会自动从 `.env.example` 复制并提示填写 Key。
+
+## 快速开始（仅后端）
 
 ```bash
 uv sync                          # 按 uv.lock 安装依赖并同步 .venv
@@ -59,6 +69,18 @@ uv run fastapi dev main.py       # 开发模式启动（自动重载）
 uv run pytest
 ```
 
+## 前端（Vue 3 + Vite）
+
+```bash
+cd frontend
+npm install
+npm run dev        # http://localhost:5173（已代理 /api 到 127.0.0.1:8000）
+```
+
+先启动后端 `uv run fastapi dev main.py`，再启动前端即可在浏览器提问并查看回答与来源。
+也可以直接在项目根目录运行 `./dev.sh` 一键启动前后端。
+详见 [frontend/README.md](frontend/README.md)。
+
 ## 目录结构
 
 - `main.py`：FastAPI 入口
@@ -70,6 +92,7 @@ uv run pytest
 - `tests/`：pytest 测试
 - `data/docs/`：政策文档（.txt/.md，gitignore 外的内容不入库）
 - `data/vector_store/`：Chroma 向量库持久化目录（gitignore）
+- `frontend/`：Vue 3 + Vite 前端（聊天式问答界面）
 
 ## 技术栈说明
 
