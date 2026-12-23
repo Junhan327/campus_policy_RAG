@@ -1,0 +1,19 @@
+[project]
+name = "campus-policy-rag"
+version = "0.1.0"
+description = "校园政策 RAG 问答服务"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi[standard]>=0.162.5",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
