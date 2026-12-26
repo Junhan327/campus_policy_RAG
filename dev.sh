@@ -11,6 +11,7 @@ cd "$ROOT_DIR"
 
 BACKEND_PORT=8000
 FRONTEND_PORT=5173
+DOCS_DIR="${DOCS_DIR:-data/docs}"
 
 # ---- 环境检查 ----
 command -v uv >/dev/null 2>&1 || {
@@ -31,6 +32,14 @@ fi
 if [ ! -d frontend/node_modules ]; then
   echo "[前端] 首次运行，安装依赖..."
   (cd frontend && npm install)
+fi
+
+# ---- 文档入库 ----
+# 增量同步：只重新嵌入新增/修改的文档，并清理已删除文档的旧片段。
+# 设置 SKIP_INGEST=1 可跳过（例如离线启动或只想看前端）。
+if [ "${SKIP_INGEST:-0}" != "1" ]; then
+  echo "[入库] 同步 ${DOCS_DIR} → 向量库..."
+  uv run python -m app.ingest "$DOCS_DIR"
 fi
 
 # ---- 退出时清理 ----

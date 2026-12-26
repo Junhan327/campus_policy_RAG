@@ -4,6 +4,7 @@ LLM 使用 DeepSeek（配置见 app/config.py 与 .env）；embedding 若未配�
 OpenAI 兼容服务，则退回 FakeEmbeddings 占位。
 """
 
+import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
@@ -25,11 +26,15 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config import Settings, get_settings
 from app.schemas import AskRequest, AskResponse, SourceDocument
+from app.services.bm25 import BM25, tokenize
 
 logger = logging.getLogger(__name__)
 
 # 支持入库的文件后缀
 SUPPORTED_SUFFIXES = {".txt", ".md"}
+
+# 倒数排名融合（RRF）的平滑常数
+RRF_K = 60
 
 
 def build_chat_model(settings: Settings | None = None) -> BaseChatModel:
@@ -144,6 +149,10 @@ class RAGEngine:
     # 运行期组件（__post_init__ 中初始化）
     splitter: RecursiveCharacterTextSplitter = field(init=False, repr=False)
     vectorstore: Chroma = field(init=False, repr=False)
+    _bm25: BM25 | None = field(init=False, default=None, repr=False)
+    _bm25_chunks: list[tuple[str, dict[str, Any]]] = field(
+        init=False, default_factory=list, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.embeddings is None:
@@ -170,6 +179,31 @@ class RAGEngine:
     def reset(self) -> None:
         """清空向量库中的全部片段。"""
         self.vectorstore.reset_collection()
+        self._invalidate_bm25()
+
+    def _invalidate_bm25(self) -> None:
+        """片段有增删改后丢弃 BM25 索引，下次检索时按需重建。"""
+        self._bm25 = None
+        self._bm25_chunks = []
+
+    def _ensure_bm25(self) -> BM25:
+        if self._bm25 is None:
+            data = self.vectorstore.get(include=["documents", "metadatas"])
+            documents = data.get("documents") or []
+            metadatas = data.get("metadatas") or []
+            self._bm25_chunks = [
+                (str(text), metadata or {})
+                for text, metadata in zip(documents, metadatas)
+            ]
+            self._bm25 = BM25.from_texts([text for text, _ in self._bm25_chunks])
+        return self._bm25
+
+    def _bm25_retrieve(
+        self, question: str, top_k: int
+    ) -> list[tuple[str, dict[str, Any]]]:
+        bm25 = self._ensure_bm25()
+        hits = bm25.search(tokenize(question), top_k=top_k)
+        return [self._bm25_chunks[idx] for idx, _score in hits]
 
     # ---- 入库阶段 ----
 
@@ -186,28 +220,52 @@ class RAGEngine:
             [Document(page_content=content, metadata={"title": title})]
         )
         self.vectorstore.add_documents(chunks)
+        self._invalidate_bm25()
         return len(chunks)
 
     def ingest_directory(self, path: str | Path) -> int:
-        """批量入库目录下的 .txt/.md 文档，返回片段总数。
+        """批量入库目录下的 .txt/.md 文档，返回本次新增的片段数。
 
-        同一文件重复入库时会替换旧片段（按 source 去重），空文件跳过。
+        按内容指纹做增量更新：未变化的文件跳过，变化的文件替换旧片段，
+        目录中已删除的文档会从向量库中清理（无 source 的记录不受影响）。
         """
         # TODO: PDF/Docx 支持可接入 langchain-pypdf / langchain-docling
         root = Path(path)
+        existing = self.vectorstore.get(include=["metadatas"])
+        stored_ids: dict[str, list[str]] = {}
+        stored_fingerprints: dict[str, set[str]] = {}
+        for chunk_id, metadata in zip(
+            existing.get("ids") or [], existing.get("metadatas") or []
+        ):
+            metadata = metadata or {}
+            source = str(metadata.get("source") or "")
+            stored_ids.setdefault(source, []).append(chunk_id)
+            stored_fingerprints.setdefault(source, set()).add(
+                str(metadata.get("fingerprint") or "")
+            )
+
         count = 0
+        seen_sources: set[str] = set()
         for file in sorted(root.rglob("*")):
-            if file.suffix.lower() not in SUPPORTED_SUFFIXES:
+            if not file.is_file() or file.suffix.lower() not in SUPPORTED_SUFFIXES:
                 continue
             content = _read_text(file)
             if not content.strip():
                 continue
-            source = str(file.relative_to(root))
+            source = file.relative_to(root).as_posix()
+            seen_sources.add(source)
+            fingerprint = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if stored_fingerprints.get(source) == {fingerprint}:
+                continue
             self._delete_by_metadata({"source": source})
             docs = [
                 Document(
                     page_content=content,
-                    metadata={"source": source, "title": file.stem},
+                    metadata={
+                        "source": source,
+                        "title": file.stem,
+                        "fingerprint": fingerprint,
+                    },
                 )
             ]
             chunks = self.splitter.split_documents(docs)
@@ -215,22 +273,45 @@ class RAGEngine:
                 continue
             self.vectorstore.add_documents(chunks)
             count += len(chunks)
+
+        # 清理目录中已删除文档的旧片段
+        pruned = False
+        for source, ids in stored_ids.items():
+            if source and source not in seen_sources:
+                self.vectorstore.delete(ids=ids)
+                pruned = True
+        if count or pruned:
+            self._invalidate_bm25()
         return count
 
     # ---- 检索阶段 ----
 
     def retrieve(self, question: str, top_k: int = 5) -> list[SourceDocument]:
-        """在向量库中检索与问题最相关的 top_k 个片段。"""
-        hits = self.vectorstore.similarity_search_with_score(question, k=top_k)
-        # Chroma 返回的是余弦距离（越小越相关），换算为余弦相似度（越大越相关）
+        """混合检索：向量召回 + BM25 关键词召回，用 RRF 融合后取 top_k。"""
+        vector_hits = self.vectorstore.similarity_search_with_score(question, k=top_k)
+        bm25_hits = self._bm25_retrieve(question, top_k)
+
+        scores: dict[tuple[str, str], float] = {}
+        docs: dict[tuple[str, str], Document] = {}
+        for rank, (doc, _distance) in enumerate(vector_hits, start=1):
+            key = (doc.metadata.get("source", ""), doc.page_content)
+            docs.setdefault(key, doc)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
+        for rank, (text, metadata) in enumerate(bm25_hits, start=1):
+            key = (metadata.get("source", ""), text)
+            docs.setdefault(key, Document(page_content=text, metadata=metadata))
+            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
+
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
         return [
             SourceDocument(
-                title=doc.metadata.get("title") or doc.metadata.get("source", ""),
-                source=doc.metadata.get("source", ""),
-                content=doc.page_content,
-                score=round(1.0 - float(distance), 4),
+                title=docs[key].metadata.get("title")
+                or docs[key].metadata.get("source", ""),
+                source=docs[key].metadata.get("source", ""),
+                content=docs[key].page_content,
+                score=round(score, 6),
             )
-            for doc, distance in hits
+            for key, score in ranked[:top_k]
         ]
 
     # ---- 生成阶段 ----

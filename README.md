@@ -17,12 +17,15 @@
 同时启动后端（<http://127.0.0.1:8000>）和前端（<http://localhost:5173>），按 `Ctrl+C` 一起停止。
 首次运行会自动安装前端依赖；缺少 `.env` 时会自动从 `.env.example` 复制并提示填写 Key。
 
+启动前会自动执行一次增量入库：把 `data/docs` 中新增/修改的文档写入向量库，并清理已删除文档的旧片段，
+因此更新 `data/docs` 后重新运行 `./dev.sh` 即可生效。跳过入库可用 `SKIP_INGEST=1 ./dev.sh`（文档目录可用 `DOCS_DIR` 覆盖）。
+
 ## 快速开始（仅后端）
 
 ```bash
 uv sync                          # 按 uv.lock 安装依赖并同步 .venv
 cp .env.example .env             # 首次：复制环境变量模板，并填入 DEEPSEEK_API_KEY、EMBEDDING_API_KEY
-uv run python -m app.ingest data/docs --reset   # 清空后把 data/docs 下的文档入库（更换 embedding 后必须加 --reset）
+uv run python -m app.ingest data/docs --reset   # 清空后把 data/docs 下的文档入库（更换 embedding 后必须加 --reset；平时增量入库可不加）
 uv run fastapi dev main.py       # 开发模式启动（自动重载）
 ```
 
@@ -31,7 +34,7 @@ uv run fastapi dev main.py       # 开发模式启动（自动重载）
 - `GET /health`：健康检查
 - `POST /api/ask`：问答接口，请求体 `{"question": "...", "top_k": 5}`
   - 返回 `answer`（回答）+ `sources`（命中的片段：`title`、`source`、`content`、`score`）
-  - `score` 是余弦相似度，**越大越相关**
+  - 检索为向量 + BM25 混合召回（RRF 融合），`score` 是融合得分，**越大越相关**
   - 未检索到资料时不调用 LLM，直接提示；上游模型调用失败返回 `502`
 
 ## 环境变量（.env）
@@ -87,8 +90,9 @@ npm run dev        # http://localhost:5173（已代理 /api 到 127.0.0.1:8000�
 - `app/config.py`：环境变量配置（pydantic-settings）
 - `app/routers/`：路由（health、chat）
 - `app/schemas.py`：请求/响应模型
-- `app/services/rag.py`：RAG 引擎（LangChain：加载 → 切分 → 向量化 → 检索 → 生成）
-- `app/ingest.py`：文档入库命令行工具（支持 `--reset`，同一文件重复入库自动替换）
+- `app/services/rag.py`：RAG 引擎（LangChain：加载 → 切分 → 向量化 → 混合检索 → 生成）
+- `app/services/bm25.py`：零依赖 BM25 关键词检索（中文单字 + 二元组分词）
+- `app/ingest.py`：文档入库命令行工具（增量更新：未变化的文件跳过，变化的替换，删除的清理；支持 `--reset` 清空重建）
 - `tests/`：pytest 测试
 - `data/docs/`：政策文档（.txt/.md，gitignore 外的内容不入库）
 - `data/vector_store/`：Chroma 向量库持久化目录（gitignore）
@@ -97,7 +101,7 @@ npm run dev        # http://localhost:5173（已代理 /api 到 127.0.0.1:8000�
 ## 技术栈说明
 
 - **框架**：FastAPI + Pydantic + pydantic-settings
-- **RAG**：LangChain 1.x（`langchain-core` LCEL 链式调用）+ Chroma 向量库
+- **RAG**：LangChain 1.x（`langchain-core` LCEL 链式调用）+ Chroma 向量库；检索为向量 + BM25 混合召回，RRF 融合
 - **LLM**：DeepSeek（`langchain-deepseek` 的 `ChatDeepSeek`，密钥来自 `.env`）
 - **Embedding**：配置 `EMBEDDING_*` 时走 OpenAI 兼容服务（推荐阿里云百炼 `qwen3.7-text-embedding` / `text-embedding-v4`）；否则 `FakeEmbeddings` 占位
 - **测试**：使用 `PlaceholderChatModel` + `FakeEmbeddings`，不联网、不需要真实 Key

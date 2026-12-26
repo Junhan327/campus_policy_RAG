@@ -16,7 +16,7 @@ class SourceDocument(BaseModel):
     title: str = ""
     source: str = ""  # 来源文件（相对 docs 目录的路径）
     content: str = ""
-    score: float = 0.0  # 相关度：余弦相似度，越大越相关
+    score: float = 0.0  # 相关度：向量 + BM25 混合检索的 RRF 融合得分，越大越相关
 
 
 class AskResponse(BaseModel):

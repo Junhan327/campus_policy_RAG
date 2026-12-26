@@ -14,8 +14,7 @@ Thumbs.db
 # 运行时数据（文档与向量库）
 data/*
 !data/.gitkeep
-!data/docs/
-!data/docs/.gitkeep
+
 
 # 环境变量与密钥
 .env
